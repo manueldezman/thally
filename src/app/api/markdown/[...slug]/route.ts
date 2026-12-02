@@ -1,3 +1,5 @@
+/** Public Markdown mirrors retain canonical provenance without internal authoring metadata. */
+
 import { NextResponse } from 'next/server'
 import { canReaderViewPage, ensureDocPublication, isDocPublished, isLocaleDirectory } from '@/data/docs'
 import { getContentSource } from '@/lib/content-source'

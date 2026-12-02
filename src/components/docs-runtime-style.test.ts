@@ -45,9 +45,13 @@ describe('documentation visual system', () => {
   it('brands only the active collection underline, not its neutral label', async () => {
     const { readFile } = await import('node:fs/promises')
     const css = await readFile('src/styles/docs-handoff.css', 'utf8')
-    const rule = css.match(/\.thally-docs-tabs \.thally-nav-tab-item\[aria-current='page'\] \{([^}]+)\}/)?.[1]
-    expect(rule).toContain('border-bottom-color: var(--docs-accent)')
-    expect(rule).not.toMatch(/(?:^|[;\n])\s*color\s*:/)
+    // The marker is a pseudo-element laid over the header rule, so the accent
+    // never has to touch the tab's own text color.
+    const marker = css.match(/\.thally-docs-tabs \.thally-nav-tab-item\[aria-current='page'\]::after \{([^}]+)\}/)?.[1]
+    expect(marker).toContain('background: var(--docs-accent)')
+    expect(marker).not.toMatch(/(?:^|[;\n])\s*color\s*:/)
+    const label = css.match(/\.thally-docs-tabs \.thally-nav-tab-item\[aria-current='page'\] \{([^}]+)\}/)?.[1] ?? ''
+    expect(label).not.toMatch(/(?:^|[;\n])\s*color\s*:/)
   })
 
   it('brands the active page-outline label and indicator with the live theme accent', async () => {
@@ -497,8 +501,9 @@ describe('documentation visual system', () => {
 
   it('never ships a fixed list of assistant suggestions', async () => {
     const { readFile } = await import('node:fs/promises')
-    const [chat, provider, statusRoute, css] = await Promise.all([
+    const [chat, stream, provider, statusRoute, css] = await Promise.all([
       readFile('src/components/docs/docs-chat.tsx', 'utf8'),
+      readFile('src/lib/ai-chat-stream.ts', 'utf8'),
       readFile('src/components/docs/code-actions-provider.tsx', 'utf8'),
       readFile('src/app/api/chat-status/route.ts', 'utf8'),
       readFile('src/styles/docs-handoff.css', 'utf8'),
@@ -510,7 +515,12 @@ describe('documentation visual system', () => {
     expect(chat).not.toContain('How do I add an API reference?')
     expect(statusRoute).toContain('deriveStarterSuggestions')
     expect(provider).toContain('starterSuggestions={chatStatus.suggestions}')
-    expect(chat).toContain('AI_FOLLOW_UPS_HEADER')
+    // The response reader now owns both terminal SSE metadata and the older
+    // response-header fallback; the panel consumes the normalized result.
+    expect(stream).toContain('AI_FOLLOW_UPS_HEADER')
+    expect(stream).toContain('normalizeAiSuggestions(record.followUps)')
+    expect(chat).toContain('readAiChatResponse')
+    expect(chat).toContain('followUps: event.followUps')
     expect(chat).toContain('deriveFollowUpSuggestions')
     // Focus is a soft halo on the composer, not a saturated accent outline.
     const composerFocus = css.slice(css.indexOf('.thally-docs-chat-composer:focus-within'))

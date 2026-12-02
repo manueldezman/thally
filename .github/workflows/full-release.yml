@@ -1,6 +1,19 @@
-# One operator dispatch drives the complete public release: synchronize the
-# standalone starter, promote an immutable release record, publish and verify
-# npm packages, then wait for Thally Cloud to promote the exact scaffold.
+# One operator dispatch drives the complete public release in two stages.
+#
+# Stage 1 (`release`, the blocking stage) synchronizes the standalone starter
+# and merges an immutable release record. The starter synchronization and the
+# record promotion overlap: the starter workflow advances its `main` by
+# fast-forward to the commit its CI verifies, so that commit's SHA is known as
+# soon as the synchronization pull request opens and the record can be
+# prepared and checked while starter CI is still running. Nothing is merged
+# early. The record merges only after its own CI passes and the selected
+# starter commit is on starter `main`, and this stage succeeds only after the
+# starter synchronization run itself succeeds.
+#
+# Stage 2 (`publication`, the asynchronous tail) starts once the record is on
+# `main`. It waits for npm publication and verification, then for Thally Cloud
+# to promote the exact scaffold. A failure there fails this workflow run.
+#
 # Destination workflows retain their own validation and recovery entrypoints;
 # this controller only coordinates fixed workflows on protected main.
 
@@ -20,13 +33,25 @@ concurrency:
 
 jobs:
   release:
-    name: Sync · Publish · Promote
+    name: Sync · Promote · Merge record
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 45
     # This no-review environment is restricted to main. It prevents a workflow
     # revision on another branch from receiving the coordinator App key while
     # keeping the dispatch itself as the single operator authorization.
     environment: release-control
+    # Only identifiers cross to the tail job. Tokens never do: each job mints
+    # its own, and step outputs are scoped to the job that produced them.
+    outputs:
+      needed: ${{ steps.stable.outputs.needed }}
+      cloud_complete: ${{ steps.stable.outputs.cloud_complete }}
+      record_sha: ${{ steps.active-release.outputs.record_sha }}
+      release_id: ${{ steps.active-release.outputs.release_id }}
+      new_release_id: ${{ steps.published.outputs.release_id }}
+      existing_release_id: ${{ steps.stable.outputs.release_id }}
+      request_id: ${{ steps.release.outputs.request_id }}
+      runtime_sha: ${{ steps.release.outputs.runtime_sha }}
+      starter_sha: ${{ steps.release.outputs.stable_starter_sha || steps.starter.outputs.starter_sha }}
     steps:
       - name: Checkout trusted release policy
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -100,8 +125,12 @@ jobs:
           request_id="full-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
           echo "request_id=$request_id" >> "$GITHUB_OUTPUT"
 
-      - name: Synchronize and merge the standalone starter
+      # Dispatch the starter synchronization and wait only until it has opened
+      # (or found unnecessary) its pull request. Its CI and merge continue in
+      # the background and are required to succeed further down.
+      - name: Start the standalone starter synchronization
         if: steps.release.outputs.current_stable != 'true'
+        id: sync
         shell: bash
         env:
           GH_TOKEN: ${{ steps.coordinator.outputs.token }}
@@ -127,7 +156,7 @@ jobs:
                 --json databaseId,displayTitle \
                 --jq ".[] | select(.displayTitle | contains(\"$REQUEST_ID\")) | .databaseId" \
                 | head -n 1
-            )"
+            )" || run_id=""
             [[ -n "$run_id" ]] && break
             sleep 5
           done
@@ -135,8 +164,33 @@ jobs:
             echo "::error::The starter synchronization run did not start."
             exit 1
           fi
-          gh run watch "$run_id" --repo thallylabs/starter --exit-status
+          echo "run_id=$run_id" >> "$GITHUB_OUTPUT"
 
+          # The starter workflow keeps this step name stable for this poll.
+          pr_step=""
+          for attempt in {1..180}; do
+            run_json="$(
+              gh run view "$run_id" --repo thallylabs/starter --json status,conclusion,jobs
+            )" || run_json='{}'
+            pr_step="$(
+              jq -r '[.jobs[]?.steps[]? | select(.name == "Open synchronization pull request" and .status == "completed")][0].conclusion // ""' <<<"$run_json"
+            )"
+            [[ -n "$pr_step" ]] && break
+            if [[ "$(jq -r '.status // ""' <<<"$run_json")" == "completed" ]]; then
+              echo "::error::Starter synchronization run $run_id ended ($(jq -r '.conclusion // "unknown"' <<<"$run_json")) before opening its pull request."
+              exit 1
+            fi
+            sleep 5
+          done
+          if [[ "$pr_step" != "success" ]]; then
+            echo "::error::Starter synchronization run $run_id did not open its pull request (step result: ${pr_step:-timed out})."
+            exit 1
+          fi
+
+      # The selection is frozen before starter CI finishes. That is safe
+      # because promote-release.yml merges the record only once this exact
+      # commit is on starter main, and this job requires the synchronization
+      # run to succeed before it reports the record as merged.
       - name: Freeze and verify the starter selection
         if: steps.release.outputs.current_stable != 'true'
         id: starter
@@ -144,9 +198,68 @@ jobs:
         env:
           GH_TOKEN: ${{ steps.coordinator.outputs.token }}
           RUNTIME_SHA: ${{ steps.release.outputs.runtime_sha }}
+          SYNC_RUN_ID: ${{ steps.sync.outputs.run_id }}
         run: |
           set -euo pipefail
-          starter_sha="$(gh api repos/thallylabs/starter/commits/main --jq .sha)"
+          # The synchronization run's merge step is skipped exactly when the
+          # starter already matched the runtime, and runs when this run pushed
+          # a generated commit. Its state says which commit to select without
+          # trusting a pull request left open by an earlier attempt.
+          merge_step=""
+          for attempt in {1..60}; do
+            merge_step="$(
+              gh run view "$SYNC_RUN_ID" --repo thallylabs/starter --json jobs \
+                --jq '[.jobs[]?.steps[]? | select(.name == "Merge after CI succeeds")][0] | if . == null then "" elif .status == "completed" then .conclusion elif .status == "in_progress" then "in_progress" else "" end'
+            )" || merge_step=""
+            [[ -n "$merge_step" ]] && break
+            sleep 5
+          done
+
+          case "$merge_step" in
+            skipped)
+              starter_sha="$(gh api repos/thallylabs/starter/commits/main --jq .sha)"
+              selection="starter main"
+              ;;
+            in_progress|success)
+              # The generated commit is the head of this runtime's
+              # synchronization branch and of its open pull request. Requiring
+              # both to agree rejects a stale or lagging view of either. If
+              # the run already merged and deleted the branch, the commit is
+              # the new starter main.
+              sync_branch="automation/runtime-${RUNTIME_SHA:0:12}"
+              selection="pull request branch $sync_branch"
+              starter_sha=""
+              for attempt in {1..12}; do
+                branch_sha="$(
+                  gh api "repos/thallylabs/starter/git/ref/heads/$sync_branch" --jq .object.sha 2>/dev/null
+                )" || branch_sha=""
+                pr_head_sha="$(
+                  gh api "repos/thallylabs/starter/pulls?state=open&base=main&head=thallylabs:$sync_branch" \
+                    --jq '.[0].head.sha // ""'
+                )" || pr_head_sha=""
+                if [[ "$branch_sha" =~ ^[0-9a-f]{40}$ && "$branch_sha" == "$pr_head_sha" ]]; then
+                  starter_sha="$branch_sha"
+                  break
+                fi
+                if [[ -z "$branch_sha" && -z "$pr_head_sha" ]] && \
+                   [[ "$(gh run view "$SYNC_RUN_ID" --repo thallylabs/starter --json conclusion --jq .conclusion)" == "success" ]]; then
+                  starter_sha="$(gh api repos/thallylabs/starter/commits/main --jq .sha)"
+                  selection="starter main after the synchronization merged"
+                  break
+                fi
+                sleep 5
+              done
+              if [[ -z "$starter_sha" ]]; then
+                echo "::error::The open starter synchronization pull request for $sync_branch could not be resolved."
+                exit 1
+              fi
+              ;;
+            *)
+              echo "::error::Starter synchronization run $SYNC_RUN_ID did not report whether it changed the starter (merge step: ${merge_step:-unknown})."
+              exit 1
+              ;;
+          esac
+
           pinned_runtime="$(
             gh api "repos/thallylabs/starter/contents/starter-release.json?ref=$starter_sha" --jq .content \
               | tr -d '\n' \
@@ -154,9 +267,10 @@ jobs:
               | jq -r .runtime.commitSha
           )"
           if [[ "$pinned_runtime" != "$RUNTIME_SHA" ]]; then
-            echo "::error::Starter main pins $pinned_runtime, not $RUNTIME_SHA."
+            echo "::error::Starter commit $starter_sha ($selection) pins $pinned_runtime, not $RUNTIME_SHA."
             exit 1
           fi
+          echo "Selected starter commit $starter_sha from $selection."
           echo "starter_sha=$starter_sha" >> "$GITHUB_OUTPUT"
 
       - name: Check whether this pair is already stable
@@ -246,8 +360,9 @@ jobs:
             echo "needed=true" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Promote and merge the immutable release record
+      - name: Start the immutable release-record promotion
         if: steps.stable.outputs.needed == 'true'
+        id: promotion
         shell: bash
         env:
           GH_TOKEN: ${{ steps.coordinator.outputs.token }}
@@ -276,7 +391,7 @@ jobs:
                 --json databaseId,displayTitle \
                 --jq ".[] | select(.displayTitle | contains(\"$REQUEST_ID\")) | .databaseId" \
                 | head -n 1
-            )"
+            )" || run_id=""
             [[ -n "$run_id" ]] && break
             sleep 5
           done
@@ -284,7 +399,154 @@ jobs:
             echo "::error::The release promotion run did not start."
             exit 1
           fi
-          gh run watch "$run_id" --repo thallylabs/thally --exit-status
+          echo "run_id=$run_id" >> "$GITHUB_OUTPUT"
+
+      # The starter run was left in the background above. The blocking stage
+      # cannot succeed unless it does, and the selected commit must be the one
+      # that reached starter main.
+      #
+      # Each observation is retried with backoff and ends in one of three
+      # answers: yes, definitely no, or unknown. The promotion is cancelled
+      # only when the selected commit is definitely not going to reach starter
+      # main. When GitHub cannot be read, nothing is cancelled: the promotion
+      # may already be merging, and its own gate refuses to merge until the
+      # commit is on starter main, so this job fails with what it actually
+      # knows and leaves that gate to decide.
+      - name: Require the starter synchronization to succeed
+        if: steps.release.outputs.current_stable != 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ steps.coordinator.outputs.token }}
+          PROMOTION_RUN_ID: ${{ steps.promotion.outputs.run_id }}
+          STARTER_SHA: ${{ steps.starter.outputs.starter_sha }}
+          SYNC_RUN_ID: ${{ steps.sync.outputs.run_id }}
+        run: |
+          set -euo pipefail
+          # Prints the run's conclusion once it has completed, or nothing if
+          # that could not be read. `gh run watch` only waits here; its exit
+          # status is ignored because it also fails on a network error.
+          starter_run_conclusion() {
+            local delay=5 attempt conclusion
+            for attempt in 1 2 3 4 5 6; do
+              gh run watch "$SYNC_RUN_ID" --repo thallylabs/starter >&2 || true
+              if conclusion="$(
+                gh run view "$SYNC_RUN_ID" --repo thallylabs/starter \
+                  --json status,conclusion \
+                  --jq 'select(.status == "completed") | .conclusion'
+              )" && [[ -n "$conclusion" ]]; then
+                echo "$conclusion"
+                return 0
+              fi
+              sleep "$delay"
+              delay=$((delay * 2))
+            done
+          }
+          # Prints landed, missing, or unknown. "ahead" or "identical" means
+          # starter main contains the selection. "missing" needs two reads
+          # that agree, so one stale answer just after a merge is not final.
+          selected_commit_state() {
+            local delay=5 attempt relation missing=0
+            for attempt in 1 2 3 4 5 6; do
+              if relation="$(
+                gh api "repos/thallylabs/starter/compare/${STARTER_SHA}...main" --jq .status
+              )"; then
+                case "$relation" in
+                  ahead|identical)
+                    echo landed
+                    return 0
+                    ;;
+                  behind|diverged)
+                    missing=$((missing + 1))
+                    if [[ "$missing" -ge 2 ]]; then
+                      echo missing
+                      return 0
+                    fi
+                    ;;
+                esac
+              fi
+              sleep "$delay"
+              delay=$((delay * 2))
+            done
+            echo unknown
+          }
+          stop_promotion() {
+            if [[ -n "$PROMOTION_RUN_ID" ]]; then
+              gh run cancel "$PROMOTION_RUN_ID" --repo thallylabs/thally ||
+                echo "::warning::Could not cancel promotion run $PROMOTION_RUN_ID; its own gate still refuses to merge."
+            fi
+          }
+
+          conclusion="$(starter_run_conclusion)"
+          state="$(selected_commit_state)"
+          echo "Starter synchronization run $SYNC_RUN_ID: ${conclusion:-not observed}; selected commit $STARTER_SHA: $state."
+
+          if [[ "$conclusion" == "success" && "$state" == "landed" ]]; then
+            exit 0
+          fi
+          case "${conclusion:-unobserved}/$state" in
+            success/missing)
+              echo "::error::Starter synchronization run $SYNC_RUN_ID succeeded, but starter main does not contain the selected commit $STARTER_SHA. The starter must advance main by fast-forward to the commit its CI verified; a squash merge creates a different commit. Deploy the fast-forward Sync Thally runtime workflow in thallylabs/starter, then run Full release again to bind the merged starter main. The release record was not merged."
+              stop_promotion
+              ;;
+            success/unknown)
+              echo "::error::Starter synchronization run $SYNC_RUN_ID succeeded, but GitHub could not confirm that starter main contains $STARTER_SHA. The promotion was left running; it merges the record only if that commit is on starter main. Check the promotion run, then run Full release again."
+              ;;
+            unobserved/landed)
+              echo "::error::The result of starter synchronization run $SYNC_RUN_ID could not be read from GitHub, although its commit $STARTER_SHA is on starter main. The promotion was left running. Check both runs, then run Full release again."
+              ;;
+            unobserved/*)
+              echo "::error::Neither the result of starter synchronization run $SYNC_RUN_ID nor the position of $STARTER_SHA on starter main could be confirmed. The promotion was left running; it merges the record only if that commit is on starter main. Check both runs, then run Full release again."
+              ;;
+            */landed)
+              echo "::error::Starter synchronization run $SYNC_RUN_ID ended with \"$conclusion\" after its verified commit $STARTER_SHA reached starter main. The promotion was left running because the commit it binds is verified and merged. Inspect the starter run, then run Full release again."
+              ;;
+            */missing)
+              echo "::error::Starter synchronization run $SYNC_RUN_ID ended with \"$conclusion\" and its commit $STARTER_SHA is not on starter main. The release record will not be merged."
+              stop_promotion
+              ;;
+            *)
+              echo "::error::Starter synchronization run $SYNC_RUN_ID ended with \"$conclusion\", and GitHub could not confirm whether $STARTER_SHA is on starter main. The promotion was cancelled; if it had already merged, run Full release again to finish that release."
+              stop_promotion
+              ;;
+          esac
+          exit 1
+
+      - name: Wait for the merged release record
+        if: steps.stable.outputs.needed == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ steps.coordinator.outputs.token }}
+          PROMOTION_RUN_ID: ${{ steps.promotion.outputs.run_id }}
+        run: |
+          set -euo pipefail
+          # Prints the run's conclusion once it has completed, or nothing if
+          # GitHub could not be read for several consecutive attempts.
+          # `gh run watch` only waits: it also exits non-zero on a transient
+          # API error, so the conclusion is read separately and decides alone.
+          run_conclusion() {
+            local repo="$1" run="$2" failures=0 state
+            while [[ "$failures" -lt 10 ]]; do
+              gh run watch "$run" --repo "$repo" >&2 || true
+              if state="$(
+                gh run view "$run" --repo "$repo" --json status,conclusion --jq '"\(.status)/\(.conclusion)"'
+              )"; then
+                failures=0
+                if [[ "$state" == completed/* ]]; then
+                  echo "${state#completed/}"
+                  return 0
+                fi
+              else
+                failures=$((failures + 1))
+              fi
+              sleep 30
+            done
+            return 0
+          }
+          conclusion="$(run_conclusion thallylabs/thally "$PROMOTION_RUN_ID")"
+          if [[ "$conclusion" != "success" ]]; then
+            echo "::error::Promotion run $PROMOTION_RUN_ID ended with \"${conclusion:-a result GitHub did not return}\". Inspect it, then run Full release again."
+            exit 1
+          fi
 
       - name: Resolve the published release record
         if: steps.stable.outputs.needed == 'true'
@@ -353,18 +615,162 @@ jobs:
           echo "record_sha=$record_sha" >> "$GITHUB_OUTPUT"
           echo "release_id=$release_id" >> "$GITHUB_OUTPUT"
 
-      - name: Wait for npm publication
-        if: steps.stable.outputs.needed == 'true' || steps.stable.outputs.cloud_complete != 'true'
-        id: publication
+      - name: Write blocking-stage summary
         shell: bash
         env:
-          GH_TOKEN: ${{ steps.coordinator.outputs.token }}
-          IS_NEW_RELEASE: ${{ steps.stable.outputs.needed }}
-          RECORD_SHA: ${{ steps.active-release.outputs.record_sha }}
-          RELEASE_ID: ${{ steps.active-release.outputs.release_id }}
-          REQUEST_ID: ${{ steps.release.outputs.request_id }}
+          CLOUD_COMPLETE: ${{ steps.stable.outputs.cloud_complete }}
+          NEEDED: ${{ steps.stable.outputs.needed }}
+          RECORD_SHA: ${{ steps.active-release.outputs.record_sha || steps.stable.outputs.record_sha }}
+          RELEASE_ID: ${{ steps.active-release.outputs.release_id || steps.stable.outputs.release_id }}
+          RUNTIME_SHA: ${{ steps.release.outputs.runtime_sha }}
+          STARTER_SHA: ${{ steps.release.outputs.stable_starter_sha || steps.starter.outputs.starter_sha }}
+        run: |
+          {
+            echo "## Release record merged"
+            echo
+            echo "- Release: \`$RELEASE_ID\`"
+            echo "- Record commit: \`$RECORD_SHA\`"
+            echo "- Runtime: \`$RUNTIME_SHA\`"
+            echo "- Starter: \`$STARTER_SHA\`"
+            if [[ "$NEEDED" == "true" ]]; then
+              echo "- Status: the starter is synchronized and the release record is on \`main\`."
+              echo "- Next: npm publication and Cloud promotion are continuing in the **Publish · Promote to Cloud** job of this run."
+            elif [[ "$CLOUD_COMPLETE" == "true" ]]; then
+              echo "- Status: this exact pair was already the stable release; nothing is left to do."
+            else
+              echo "- Status: this exact pair was already recorded; its interrupted publication was restarted."
+              echo "- Next: npm publication and Cloud promotion are continuing in the **Publish · Promote to Cloud** job of this run."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # The asynchronous tail. Nothing here changes a repository: it observes the
+  # publication that the merged record started and fails this run if npm
+  # verification or the Cloud promotion fails. Its one side effect is an early,
+  # warning-only start of the hosted toolchain sync. To recover from a failure
+  # here, dispatch Full release again; it detects the merged record and
+  # re-drives only the interrupted publication.
+  publication:
+    name: Publish · Promote to Cloud
+    needs: release
+    runs-on: ubuntu-latest
+    # Covers npm publication plus the managed promotion, which may first wait
+    # for its hosted toolchain synchronization (including that change's CI).
+    # Normal runs finish far sooner; this bounds only a slow but healthy run.
+    # It is at least the sum of every step's own bound, counting each Cloud
+    # wait stage at its budget, so the last stage's clear error comes first.
+    timeout-minutes: 200
+    # The same main-restricted environment as the blocking stage. This job
+    # mints its own tokens and none is passed between jobs: a read-only
+    # observer for npm, a fresh read-only observer for each Cloud wait stage,
+    # and one that can only start the hosted toolchain sync.
+    environment: release-control
+    steps:
+      - name: Reject non-main dispatches
+        run: test "$GITHUB_REF" = refs/heads/main
+
+      - name: Mint the publication observer token
+        if: needs.release.outputs.needed == 'true' || needs.release.outputs.cloud_complete != 'true'
+        id: publication-observer
+        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
+        with:
+          client-id: ${{ vars.RELEASE_COORDINATOR_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_COORDINATOR_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: thally
+          permission-actions: read
+          permission-contents: read
+
+      # The Cloud promotion synchronizes the hosted toolchain to this release's
+      # runtime before it promotes, and waits for that itself.
+      # Starting the sync here only lets it overlap npm publication. Both
+      # steps are warning-only: neither can fail or delay this job, and no
+      # later step reads them.
+      - name: Mint the early toolchain sync token
+        if: needs.release.outputs.needed == 'true' || needs.release.outputs.cloud_complete != 'true'
+        id: early-toolchain-token
+        continue-on-error: true
+        timeout-minutes: 5
+        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
+        with:
+          client-id: ${{ vars.RELEASE_COORDINATOR_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_COORDINATOR_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: thally-cloud
+          permission-actions: write
+
+      - name: Start the Cloud toolchain sync early
+        if: needs.release.outputs.needed == 'true' || needs.release.outputs.cloud_complete != 'true'
+        id: early-toolchain
+        continue-on-error: true
+        timeout-minutes: 5
+        shell: bash
+        env:
+          GH_TOKEN: ${{ steps.early-toolchain-token.outputs.token }}
+          RUNTIME_SHA: ${{ needs.release.outputs.runtime_sha }}
+        run: |
+          # Dispatch only. Every failure is a warning and the step exits 0.
+          set -uo pipefail
+          early_request="early-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          if [[ -z "$GH_TOKEN" ]]; then
+            echo "::warning::Could not mint a token to start the Cloud toolchain sync early; the Cloud promotion still synchronizes it."
+            exit 0
+          fi
+          if [[ ! "$RUNTIME_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::warning::Did not start the Cloud toolchain sync early: the runtime commit \"$RUNTIME_SHA\" is not a full SHA."
+            exit 0
+          fi
+          if jq -n \
+              --arg source_sha "$RUNTIME_SHA" \
+              --arg request_id "$early_request" \
+              '{ref: "main", inputs: {source_sha: $source_sha, request_id: $request_id}}' \
+            | gh api --method POST \
+              repos/thallylabs/thally-cloud/actions/workflows/sync-public-toolchain.yml/dispatches \
+              --input - >/dev/null; then
+            echo "Started the Cloud toolchain sync for $RUNTIME_SHA ($early_request)."
+          else
+            echo "::warning::Could not start the Cloud toolchain sync early for $RUNTIME_SHA; the Cloud promotion still synchronizes it."
+          fi
+          exit 0
+
+      # Its observer token was minted at the start of this job, so this wait
+      # and the steps before it stay well inside the token's one hour.
+      - name: Wait for npm publication
+        if: needs.release.outputs.needed == 'true' || needs.release.outputs.cloud_complete != 'true'
+        id: publication
+        timeout-minutes: 40
+        shell: bash
+        env:
+          GH_TOKEN: ${{ steps.publication-observer.outputs.token }}
+          IS_NEW_RELEASE: ${{ needs.release.outputs.needed }}
+          RECORD_SHA: ${{ needs.release.outputs.record_sha }}
+          RELEASE_ID: ${{ needs.release.outputs.release_id }}
+          REQUEST_ID: ${{ needs.release.outputs.request_id }}
         run: |
           set -euo pipefail
+          # Prints the run's conclusion once it has completed, or nothing if
+          # GitHub could not be read for several consecutive attempts.
+          # `gh run watch` only waits: it also exits non-zero on a transient
+          # API error, so the conclusion is read separately and decides alone.
+          run_conclusion() {
+            local repo="$1" run="$2" failures=0 state
+            while [[ "$failures" -lt 10 ]]; do
+              gh run watch "$run" --repo "$repo" >&2 || true
+              if state="$(
+                gh run view "$run" --repo "$repo" --json status,conclusion --jq '"\(.status)/\(.conclusion)"'
+              )"; then
+                failures=0
+                if [[ "$state" == completed/* ]]; then
+                  echo "${state#completed/}"
+                  return 0
+                fi
+              else
+                failures=$((failures + 1))
+              fi
+              sleep 30
+            done
+            return 0
+          }
+          # A failed lookup counts as "not found yet" and is retried.
           publish_run=""
           for attempt in {1..120}; do
             if [[ "$IS_NEW_RELEASE" == "true" ]]; then
@@ -377,7 +783,7 @@ jobs:
                   --json databaseId,headSha \
                   --jq ".[] | select(.headSha == \"$RECORD_SHA\") | .databaseId" \
                   | head -n 1
-              )"
+              )" || publish_run=""
             else
               publish_run="$(
                 gh run list \
@@ -388,7 +794,7 @@ jobs:
                   --json databaseId,displayTitle \
                   --jq ".[] | select(.displayTitle | contains(\"$REQUEST_ID\")) | .databaseId" \
                   | head -n 1
-              )"
+              )" || publish_run=""
             fi
             [[ -n "$publish_run" ]] && break
             sleep 5
@@ -397,18 +803,36 @@ jobs:
             echo "::error::Package publication did not start for $RECORD_SHA."
             exit 1
           fi
-          gh run watch "$publish_run" --repo thallylabs/thally --exit-status
-          publish_attempt="$(
-            gh api "repos/thallylabs/thally/actions/runs/$publish_run" --jq .run_attempt
-          )"
+          conclusion="$(run_conclusion thallylabs/thally "$publish_run")"
+          if [[ "$conclusion" != "success" ]]; then
+            echo "::error::Package publication run $publish_run ended with \"${conclusion:-a result GitHub did not return}\". Inspect it, then run Full release again."
+            exit 1
+          fi
+          publish_attempt=""
+          for attempt in 1 2 3 4 5 6; do
+            publish_attempt="$(
+              gh api "repos/thallylabs/thally/actions/runs/$publish_run" --jq .run_attempt
+            )" || publish_attempt=""
+            [[ -n "$publish_attempt" ]] && break
+            sleep 10
+          done
+          if [[ -z "$publish_attempt" ]]; then
+            echo "::error::GitHub did not return the attempt number of publication run $publish_run. Run Full release again."
+            exit 1
+          fi
           handoff_id="handoff-${publish_run}-${publish_attempt}"
           echo "expected_cloud_title=scaffold-production · automated · ${handoff_id} · ${RELEASE_ID} · ${RECORD_SHA}" >> "$GITHUB_OUTPUT"
 
-      # Installation tokens expire after one hour. Mint this observer only
-      # after npm completes so a long baseline build retains a fresh token.
+      # Installation tokens expire after one hour, and the Cloud promotion may
+      # run longer: it can first wait for the hosted toolchain sync to land.
+      # The wait is therefore split into 3 bounded stages. Each mints a fresh
+      # read-only observer just before it, waits at most STAGE_BUDGET_MINUTES,
+      # and runs only if the previous stage handed off a run still in progress.
+      # Each stage's timeout-minutes is a backstop below the token lifetime.
       - name: Mint the Cloud observer token
-        if: steps.stable.outputs.needed == 'true' || steps.stable.outputs.cloud_complete != 'true'
+        if: needs.release.outputs.needed == 'true' || needs.release.outputs.cloud_complete != 'true'
         id: cloud-observer
+        timeout-minutes: 5
         uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
         with:
           client-id: ${{ vars.RELEASE_COORDINATOR_CLIENT_ID }}
@@ -419,15 +843,22 @@ jobs:
           permission-contents: read
 
       - name: Wait for exact Cloud production handoff
-        if: steps.stable.outputs.needed == 'true' || steps.stable.outputs.cloud_complete != 'true'
+        if: needs.release.outputs.needed == 'true' || needs.release.outputs.cloud_complete != 'true'
+        id: cloud-wait-1
+        timeout-minutes: 55
         shell: bash
         env:
           COORDINATOR_ACTOR: ${{ vars.RELEASE_COORDINATOR_ACTOR }}
           EXPECTED_TITLE: ${{ steps.publication.outputs.expected_cloud_title }}
           GH_TOKEN: ${{ steps.cloud-observer.outputs.token }}
-          RELEASE_ID: ${{ steps.active-release.outputs.release_id }}
+          RELEASE_ID: ${{ needs.release.outputs.release_id }}
+          STAGE_BUDGET_MINUTES: 45
+          WAIT_STAGE: 1
+          WAIT_STAGES: 3
         run: |
           set -euo pipefail
+          started="$(date +%s)"
+          # A failed lookup counts as "not found yet" and is retried.
           cloud_run=""
           for attempt in {1..120}; do
             cloud_run="$(
@@ -438,7 +869,7 @@ jobs:
                   --arg title "$EXPECTED_TITLE" \
                   '.workflow_runs[] | select(.display_title == $title and .actor.login == $actor) | .id' \
                 | head -n 1
-            )"
+            )" || cloud_run=""
             [[ -n "$cloud_run" ]] && break
             sleep 5
           done
@@ -446,16 +877,264 @@ jobs:
             echo "::error::Cloud scaffold promotion did not start for $RELEASE_ID."
             exit 1
           fi
-          gh run watch "$cloud_run" --repo thallylabs/thally-cloud --exit-status
+          echo "run_id=$cloud_run" >> "$GITHUB_OUTPUT"
+          # Bounded wait: this stage reads GitHub only with the token minted just
+          # before it, and for at most STAGE_BUDGET_MINUTES, so that token cannot
+          # expire mid-wait. It ends in one of three ways: the run concluded (its
+          # result decides, as before), GitHub reads kept failing, or the budget ran
+          # out while the run was still going. The last hands off to the next stage
+          # or, in the final stage, fails with the run's address.
+          # `gh run watch` only waits, and never past the budget: it also exits
+          # non-zero on a transient API error, so the conclusion is read separately
+          # and decides alone.
+          run_url="https://github.com/thallylabs/thally-cloud/actions/runs/$cloud_run"
+          deadline=$((started + STAGE_BUDGET_MINUTES * 60))
+          failures=0
+          result=""
+          while [[ -z "$result" ]]; do
+            remaining=$((deadline - $(date +%s)))
+            if [[ "$remaining" -gt 0 ]]; then
+              timeout "$remaining" gh run watch "$cloud_run" --repo thallylabs/thally-cloud >&2 || true
+            fi
+            if state="$(
+              gh run view "$cloud_run" --repo thallylabs/thally-cloud --json status,conclusion --jq '"\(.status)/\(.conclusion)"'
+            )"; then
+              failures=0
+              if [[ "$state" == completed/* ]]; then
+                result="concluded"
+                conclusion="${state#completed/}"
+              elif [[ "$(date +%s)" -ge "$deadline" ]]; then
+                result="budget"
+              fi
+            else
+              failures=$((failures + 1))
+              if [[ "$failures" -ge 10 ]]; then
+                result="unreadable"
+              fi
+            fi
+            if [[ -z "$result" ]]; then
+              sleep 30
+            fi
+          done
+
+          case "$result" in
+            concluded)
+              if [[ "$conclusion" != "success" ]]; then
+                echo "::error::Cloud scaffold promotion run $cloud_run ended with \"${conclusion:-a result GitHub did not return}\". Inspect it in thally-cloud, then run Full release again."
+                exit 1
+              fi
+              echo "concluded=true" >> "$GITHUB_OUTPUT"
+              ;;
+            unreadable)
+              echo "::error::Cloud scaffold promotion run $cloud_run ended with \"a result GitHub did not return\". Inspect it in thally-cloud, then run Full release again."
+              exit 1
+              ;;
+            budget)
+              if [[ "$WAIT_STAGE" -ge "$WAIT_STAGES" ]]; then
+                echo "::error::Cloud scaffold promotion run $run_url is still running after $((WAIT_STAGES * STAGE_BUDGET_MINUTES)) minutes. Let it finish, then run Full release again: it recognizes a completed promotion of this release, and otherwise restarts only the interrupted publication."
+                exit 1
+              fi
+              echo "::notice::Cloud scaffold promotion run $run_url is still running after wait $WAIT_STAGE of $WAIT_STAGES; continuing with a fresh observer token."
+              echo "concluded=false" >> "$GITHUB_OUTPUT"
+              ;;
+          esac
+
+      - name: Mint the Cloud observer token (wait 2)
+        if: steps.cloud-wait-1.outputs.concluded == 'false'
+        id: cloud-observer-2
+        timeout-minutes: 5
+        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
+        with:
+          client-id: ${{ vars.RELEASE_COORDINATOR_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_COORDINATOR_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: thally-cloud
+          permission-actions: read
+          permission-contents: read
+
+      - name: Keep waiting for the Cloud production handoff (wait 2)
+        if: steps.cloud-wait-1.outputs.concluded == 'false'
+        id: cloud-wait-2
+        timeout-minutes: 55
+        shell: bash
+        env:
+          CLOUD_RUN: ${{ steps.cloud-wait-1.outputs.run_id }}
+          GH_TOKEN: ${{ steps.cloud-observer-2.outputs.token }}
+          STAGE_BUDGET_MINUTES: 45
+          WAIT_STAGE: 2
+          WAIT_STAGES: 3
+        run: |
+          set -euo pipefail
+          started="$(date +%s)"
+          # The run found by the first wait; it is never looked up again.
+          cloud_run="$CLOUD_RUN"
+          if [[ ! "$cloud_run" =~ ^[0-9]+$ ]]; then
+            echo "::error::The Cloud scaffold promotion run to keep waiting on is unknown (\"$cloud_run\"). Run Full release again."
+            exit 1
+          fi
+          # Bounded wait: this stage reads GitHub only with the token minted just
+          # before it, and for at most STAGE_BUDGET_MINUTES, so that token cannot
+          # expire mid-wait. It ends in one of three ways: the run concluded (its
+          # result decides, as before), GitHub reads kept failing, or the budget ran
+          # out while the run was still going. The last hands off to the next stage
+          # or, in the final stage, fails with the run's address.
+          # `gh run watch` only waits, and never past the budget: it also exits
+          # non-zero on a transient API error, so the conclusion is read separately
+          # and decides alone.
+          run_url="https://github.com/thallylabs/thally-cloud/actions/runs/$cloud_run"
+          deadline=$((started + STAGE_BUDGET_MINUTES * 60))
+          failures=0
+          result=""
+          while [[ -z "$result" ]]; do
+            remaining=$((deadline - $(date +%s)))
+            if [[ "$remaining" -gt 0 ]]; then
+              timeout "$remaining" gh run watch "$cloud_run" --repo thallylabs/thally-cloud >&2 || true
+            fi
+            if state="$(
+              gh run view "$cloud_run" --repo thallylabs/thally-cloud --json status,conclusion --jq '"\(.status)/\(.conclusion)"'
+            )"; then
+              failures=0
+              if [[ "$state" == completed/* ]]; then
+                result="concluded"
+                conclusion="${state#completed/}"
+              elif [[ "$(date +%s)" -ge "$deadline" ]]; then
+                result="budget"
+              fi
+            else
+              failures=$((failures + 1))
+              if [[ "$failures" -ge 10 ]]; then
+                result="unreadable"
+              fi
+            fi
+            if [[ -z "$result" ]]; then
+              sleep 30
+            fi
+          done
+
+          case "$result" in
+            concluded)
+              if [[ "$conclusion" != "success" ]]; then
+                echo "::error::Cloud scaffold promotion run $cloud_run ended with \"${conclusion:-a result GitHub did not return}\". Inspect it in thally-cloud, then run Full release again."
+                exit 1
+              fi
+              echo "concluded=true" >> "$GITHUB_OUTPUT"
+              ;;
+            unreadable)
+              echo "::error::Cloud scaffold promotion run $cloud_run ended with \"a result GitHub did not return\". Inspect it in thally-cloud, then run Full release again."
+              exit 1
+              ;;
+            budget)
+              if [[ "$WAIT_STAGE" -ge "$WAIT_STAGES" ]]; then
+                echo "::error::Cloud scaffold promotion run $run_url is still running after $((WAIT_STAGES * STAGE_BUDGET_MINUTES)) minutes. Let it finish, then run Full release again: it recognizes a completed promotion of this release, and otherwise restarts only the interrupted publication."
+                exit 1
+              fi
+              echo "::notice::Cloud scaffold promotion run $run_url is still running after wait $WAIT_STAGE of $WAIT_STAGES; continuing with a fresh observer token."
+              echo "concluded=false" >> "$GITHUB_OUTPUT"
+              ;;
+          esac
+
+      - name: Mint the Cloud observer token (wait 3)
+        if: steps.cloud-wait-2.outputs.concluded == 'false'
+        id: cloud-observer-3
+        timeout-minutes: 5
+        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
+        with:
+          client-id: ${{ vars.RELEASE_COORDINATOR_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_COORDINATOR_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: thally-cloud
+          permission-actions: read
+          permission-contents: read
+
+      - name: Keep waiting for the Cloud production handoff (wait 3)
+        if: steps.cloud-wait-2.outputs.concluded == 'false'
+        id: cloud-wait-3
+        timeout-minutes: 55
+        shell: bash
+        env:
+          CLOUD_RUN: ${{ steps.cloud-wait-1.outputs.run_id }}
+          GH_TOKEN: ${{ steps.cloud-observer-3.outputs.token }}
+          STAGE_BUDGET_MINUTES: 45
+          WAIT_STAGE: 3
+          WAIT_STAGES: 3
+        run: |
+          set -euo pipefail
+          started="$(date +%s)"
+          # The run found by the first wait; it is never looked up again.
+          cloud_run="$CLOUD_RUN"
+          if [[ ! "$cloud_run" =~ ^[0-9]+$ ]]; then
+            echo "::error::The Cloud scaffold promotion run to keep waiting on is unknown (\"$cloud_run\"). Run Full release again."
+            exit 1
+          fi
+          # Bounded wait: this stage reads GitHub only with the token minted just
+          # before it, and for at most STAGE_BUDGET_MINUTES, so that token cannot
+          # expire mid-wait. It ends in one of three ways: the run concluded (its
+          # result decides, as before), GitHub reads kept failing, or the budget ran
+          # out while the run was still going. The last hands off to the next stage
+          # or, in the final stage, fails with the run's address.
+          # `gh run watch` only waits, and never past the budget: it also exits
+          # non-zero on a transient API error, so the conclusion is read separately
+          # and decides alone.
+          run_url="https://github.com/thallylabs/thally-cloud/actions/runs/$cloud_run"
+          deadline=$((started + STAGE_BUDGET_MINUTES * 60))
+          failures=0
+          result=""
+          while [[ -z "$result" ]]; do
+            remaining=$((deadline - $(date +%s)))
+            if [[ "$remaining" -gt 0 ]]; then
+              timeout "$remaining" gh run watch "$cloud_run" --repo thallylabs/thally-cloud >&2 || true
+            fi
+            if state="$(
+              gh run view "$cloud_run" --repo thallylabs/thally-cloud --json status,conclusion --jq '"\(.status)/\(.conclusion)"'
+            )"; then
+              failures=0
+              if [[ "$state" == completed/* ]]; then
+                result="concluded"
+                conclusion="${state#completed/}"
+              elif [[ "$(date +%s)" -ge "$deadline" ]]; then
+                result="budget"
+              fi
+            else
+              failures=$((failures + 1))
+              if [[ "$failures" -ge 10 ]]; then
+                result="unreadable"
+              fi
+            fi
+            if [[ -z "$result" ]]; then
+              sleep 30
+            fi
+          done
+
+          case "$result" in
+            concluded)
+              if [[ "$conclusion" != "success" ]]; then
+                echo "::error::Cloud scaffold promotion run $cloud_run ended with \"${conclusion:-a result GitHub did not return}\". Inspect it in thally-cloud, then run Full release again."
+                exit 1
+              fi
+              echo "concluded=true" >> "$GITHUB_OUTPUT"
+              ;;
+            unreadable)
+              echo "::error::Cloud scaffold promotion run $cloud_run ended with \"a result GitHub did not return\". Inspect it in thally-cloud, then run Full release again."
+              exit 1
+              ;;
+            budget)
+              if [[ "$WAIT_STAGE" -ge "$WAIT_STAGES" ]]; then
+                echo "::error::Cloud scaffold promotion run $run_url is still running after $((WAIT_STAGES * STAGE_BUDGET_MINUTES)) minutes. Let it finish, then run Full release again: it recognizes a completed promotion of this release, and otherwise restarts only the interrupted publication."
+                exit 1
+              fi
+              echo "::notice::Cloud scaffold promotion run $run_url is still running after wait $WAIT_STAGE of $WAIT_STAGES; continuing with a fresh observer token."
+              echo "concluded=false" >> "$GITHUB_OUTPUT"
+              ;;
+          esac
 
       - name: Write release summary
         shell: bash
         env:
-          EXISTING_CLOUD_COMPLETE: ${{ steps.stable.outputs.cloud_complete }}
-          EXISTING_RELEASE_ID: ${{ steps.stable.outputs.release_id }}
-          NEW_RELEASE_ID: ${{ steps.published.outputs.release_id }}
-          RUNTIME_SHA: ${{ steps.release.outputs.runtime_sha }}
-          STARTER_SHA: ${{ steps.release.outputs.stable_starter_sha || steps.starter.outputs.starter_sha }}
+          EXISTING_CLOUD_COMPLETE: ${{ needs.release.outputs.cloud_complete }}
+          EXISTING_RELEASE_ID: ${{ needs.release.outputs.existing_release_id }}
+          NEW_RELEASE_ID: ${{ needs.release.outputs.new_release_id }}
+          RUNTIME_SHA: ${{ needs.release.outputs.runtime_sha }}
+          STARTER_SHA: ${{ needs.release.outputs.starter_sha }}
         run: |
           release_id="${NEW_RELEASE_ID:-$EXISTING_RELEASE_ID}"
           {
