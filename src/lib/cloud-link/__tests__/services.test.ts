@@ -34,6 +34,7 @@ import {
   parseAiAnswerSources,
 } from '@/lib/ai-answer-sources'
 import { parseAiFollowUps } from '@/lib/ai-chat-suggestions'
+import { publishedContentUnavailable } from '@/lib/content-source/errors'
 
 const cloudConfig = {
   siteId: 'site-1',
@@ -147,6 +148,80 @@ describe('Thally Cloud service adapters', () => {
     })
   })
 
+  it.each(['text/event-stream', 'Text/Event-Stream; charset=UTF-8'])('forwards %s chunks without buffering and aborts on disconnect', async (contentType) => {
+    mocks.getRelevantChunks.mockResolvedValue([])
+    let upstreamController!: ReadableStreamDefaultController<Uint8Array>
+    const upstream = new Response(new ReadableStream<Uint8Array>({ start(controller) { upstreamController = controller } }), {
+      headers: { 'content-type': contentType, 'cache-control': 'public', 'x-accel-buffering': 'yes', 'x-upstream-internal': 'test-value' },
+    })
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValue(upstream)
+    const controller = new AbortController()
+    const response = await handleCloudAiChat(new Request('https://docs.example.com/api/chat', {
+      method: 'POST', headers: { accept: 'text/event-stream' }, signal: controller.signal,
+      body: JSON.stringify({ messages: [{ role: 'user', content: 'How?' }] }),
+    }))
+    const options = fetchMock.mock.calls[0][1]!
+    expect(options.headers).toMatchObject({ accept: 'text/event-stream', authorization: 'Bearer release-grant' })
+    expect(response.headers.get('content-type')).toBe(contentType)
+    expect(response.headers.get('cache-control')).toBe('no-store, no-transform')
+    expect(response.headers.get('x-accel-buffering')).toBe('no')
+    expect(response.headers.get('x-upstream-internal')).toBeNull()
+    expect(response.body).toBe(upstream.body)
+    expect(upstream.bodyUsed).toBe(false)
+    expect(response.headers.get('server-timing')).toMatch(/^thally_runtime_prep;dur=\d+\.\d, thally_retrieval;dur=\d+\.\d, thally_upstream_headers;dur=\d+\.\d$/)
+    const reader = response.body!.getReader()
+    const firstRead = reader.read()
+    const chunk = new TextEncoder().encode('data: {"type":"answer","text":"First"}\n\n')
+    upstreamController.enqueue(chunk)
+    // The upstream stays open: the first chunk must arrive before completion.
+    await expect(firstRead).resolves.toEqual({ value: chunk, done: false })
+    expect(options.signal?.aborted).toBe(false)
+    controller.abort()
+    expect(options.signal?.aborted).toBe(true)
+    await reader.cancel()
+  })
+
+  it.each([
+    [200, 'text/plain; charset=utf-8'],
+    [200, 'application/json'],
+    [503, 'text/event-stream'],
+  ])('keeps status %i %s fallback headers and body unchanged', async (status, contentType) => {
+    mocks.getRelevantChunks.mockResolvedValue([])
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response('Original response', {
+      status, headers: { 'content-type': contentType, 'x-accel-buffering': 'no' },
+    }))
+    const response = await handleCloudAiChat(new Request('https://docs.example.com/api/chat', {
+      method: 'POST', headers: { accept: 'text/event-stream' },
+      body: JSON.stringify({ messages: [{ role: 'user', content: 'How?' }] }),
+    }))
+    expect(response.status).toBe(status)
+    expect(response.headers.get('content-type')).toBe(contentType)
+    expect(response.headers.get('cache-control')).toBe('no-store')
+    expect(response.headers.get('x-accel-buffering')).toBeNull()
+    await expect(response.text()).resolves.toBe('Original response')
+  })
+
+  it('measures local stages and forwards only finite allowlisted numeric service timings', async () => {
+    let clock = 0
+    const timingSpy = vi.spyOn(performance, 'now').mockImplementation(() => clock)
+    mocks.getCloudSiteConfig.mockImplementationOnce(async () => { clock = 5; return cloudConfig })
+    mocks.getCloudServiceGrant.mockImplementationOnce(async () => { clock = 12; return 'release-grant' })
+    mocks.getRelevantChunks.mockImplementationOnce(async () => { clock = 42; return [] })
+    const upstream = new Response('Grounded answer', { headers: {
+      'server-timing': 'thally_auth;dur=7.25, thally_admission;dur=12, thally_reservation;dur=10;desc="private-key", db;dur=9;desc="tenant-id", thally_auth;dur=999, thally_reservation;dur=14.5, thally_admission;dur=-1, thally_auth;dur=Infinity',
+    } })
+    vi.spyOn(globalThis, 'fetch').mockImplementationOnce(async () => { clock = 82; return upstream })
+    try {
+      const response = await handleCloudAiChat(new Request('https://docs.example.com/api/chat', {
+        method: 'POST', body: JSON.stringify({ messages: [{ role: 'user', content: 'Question' }] }),
+      }))
+      expect(response.headers.get('server-timing')).toBe('thally_runtime_prep;dur=12.0, thally_retrieval;dur=30.0, thally_upstream_headers;dur=40.0, thally_auth;dur=7.3, thally_admission;dur=12.0, thally_reservation;dur=14.5')
+      expect(response.headers.get('server-timing')).not.toMatch(/desc|private-key|tenant-id|db;|Infinity|-1/)
+      expect(upstream.bodyUsed).toBe(false)
+      await expect(response.text()).resolves.toBe('Grounded answer')
+    } finally { timingSpy.mockRestore() }
+  })
+
   it('re-normalizes model-written follow-ups before relaying them to the browser', async () => {
     vi.stubEnv('THALLY_CLOUD_URL', 'https://cloud.example.com')
     mocks.getRelevantChunks.mockResolvedValue([])
@@ -191,6 +266,19 @@ describe('Thally Cloud service adapters', () => {
         headers: expect.objectContaining({ authorization: 'Bearer release-grant' }),
       }),
     )
+  })
+
+  it('returns a closed transient readiness failure without forwarding or hiding unrelated errors', async () => {
+    const fetchMock = vi.spyOn(globalThis, 'fetch')
+    mocks.getRelevantChunks.mockRejectedValueOnce(publishedContentUnavailable())
+    const request = () => new Request('https://docs.example.com/api/chat', { method: 'POST', body: JSON.stringify({ messages: [{ role: 'user', content: 'Question' }] }) })
+    const response = await handleCloudAiChat(request())
+    expect(response.status).toBe(503)
+    await expect(response.text()).resolves.toBe('Thally AI is temporarily unavailable. Please try again.')
+    expect(fetchMock).not.toHaveBeenCalled()
+    mocks.getRelevantChunks.mockRejectedValueOnce(new Error('Programming failure'))
+    await expect(handleCloudAiChat(request())).rejects.toThrow('Programming failure')
+    expect(fetchMock).not.toHaveBeenCalled()
   })
 
   it('does not send disabled agent analytics', async () => {
